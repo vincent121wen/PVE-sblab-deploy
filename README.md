@@ -264,3 +264,75 @@ ifreload -a
 - [ ] 在 pve03 執行 `pvecm add 10.10.10.11 --link0 10.10.10.13`
 - [ ] `pvecm status` 確認三節點 quorum 正常
 
+
+## 執行記錄 / 已知問題（Step 3：Cluster Join）
+
+### 問題：pvecm add 用 corosync IP 會導致 SSL hostname 驗證失敗
+
+原版腳本的 `pvecm add` 使用 corosync IP（`10.10.10.11`）連線，
+但 pve01 的 SSL 憑證是用 hostname `pve01` 或管理 IP（`192.168.168.11`）
+簽發的，導致以下錯誤：
+
+```
+500 Can't connect to 10.10.10.11:8006 (hostname verification failed)
+```
+
+**已修正**：`03-cluster-join.sh` 的 `pvecm add` 改為使用管理 IP：
+
+```bash
+pvecm add 192.168.168.11 --link0 10.10.10.12   # pve02
+pvecm add 192.168.168.11 --link0 10.10.10.13   # pve03
+```
+
+API 連線走管理網路（`192.168.168.11`），corosync 心跳仍走 VLAN10（`--link0`）。
+
+### 備註：也可以用 GUI 方式 join
+
+若腳本方式有問題，可在 pve02/pve03 的 GUI 上透過
+`Datacenter` → `Cluster` → `Join Information` 的方式加入，
+GUI 會自動處理 API 連線與 corosync link 的設定。
+
+## 執行記錄（Step 7：Ceph Pool + VM Storage 建立與驗證）
+
+### Pool 建立
+
+在 pve01 GUI 的 `pve01` → `Ceph` → `Pools` 建立：
+- **Pool 名稱**：`vm-pool`
+- **Size**：3（三副本）
+- **Min. Size**：2
+- **PG Autoscale**：on
+
+### Storage 建立
+
+在 `Datacenter` → `Storage` → `Add` → `RBD` 建立：
+- **ID**：`ceph-vm`（PVE 層 storage 名稱）
+- **Pool**：`vm-pool`（對應的 Ceph pool）
+- **Monitor(s)**：pve01, pve02, pve03
+- **Content**：Disk image
+
+### PVE 層 vs Ceph 層的關係
+
+```
+PVE 層（GUI/API 操作）
+  └── ceph-vm（Storage ID）
+        ↓ 指向
+Ceph 層（實際儲存）
+  └── vm-pool（Ceph Pool）
+        ↓ 分散存放於
+        osd.0 ~ osd.8（pve01/pve02/pve03 各 3 顆磁碟）
+```
+
+- `ceph-vm` 是建 VM 時選的 storage 名稱（PVE 層）
+- `vm-pool` 是 Ceph 指令操作的 pool 名稱（Ceph 層）
+- PVE 自動產生的 `vm-pool` storage entry 已停用，避免混淆
+
+### 驗證結果
+
+建立測試 VM（VMID 9001），確認磁碟存在 Ceph pool 中：
+
+```bash
+rbd ls vm-pool
+# 輸出：vm-9001-disk-0
+```
+
+**整個建置流程驗證完成，HEALTH_OK。**
